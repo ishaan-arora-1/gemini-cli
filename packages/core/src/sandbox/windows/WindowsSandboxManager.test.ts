@@ -5,28 +5,31 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import fs from 'node:fs';
-import { WindowsSandboxManager } from './windowsSandboxManager.js';
-import type { SandboxRequest } from './sandboxManager.js';
-import { spawnAsync } from '../utils/shell-utils.js';
+import { WindowsSandboxManager } from './WindowsSandboxManager.js';
+import type { SandboxRequest } from '../../services/sandboxManager.js';
+import { spawnAsync } from '../../utils/shell-utils.js';
 
-vi.mock('../utils/shell-utils.js', () => ({
+vi.mock('../../utils/shell-utils.js', () => ({
   spawnAsync: vi.fn(),
 }));
 
 describe('WindowsSandboxManager', () => {
   let manager: WindowsSandboxManager;
+  let testCwd: string;
 
   beforeEach(() => {
     vi.spyOn(os, 'platform').mockReturnValue('win32');
     vi.spyOn(fs.promises, 'stat').mockResolvedValue({} as fs.Stats);
-    manager = new WindowsSandboxManager({ workspace: '/test/workspace' });
+    testCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-cli-test-'));
+    manager = new WindowsSandboxManager({ workspace: testCwd });
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
+    fs.rmSync(testCwd, { recursive: true, force: true });
   });
 
   describe('Command Preparation', () => {
@@ -34,7 +37,7 @@ describe('WindowsSandboxManager', () => {
       const req: SandboxRequest = {
         command: 'whoami',
         args: ['/groups'],
-        cwd: '/test/cwd',
+        cwd: testCwd,
         env: { TEST_VAR: 'test_value' },
         policy: {
           networkAccess: false,
@@ -44,7 +47,7 @@ describe('WindowsSandboxManager', () => {
       const result = await manager.prepareCommand(req);
 
       expect(result.program).toContain('GeminiSandbox.exe');
-      expect(result.args).toEqual(['0', '/test/cwd', 'whoami', '/groups']);
+      expect(result.args).toEqual(['0', testCwd, 'whoami', '/groups']);
     });
   });
 
@@ -53,7 +56,7 @@ describe('WindowsSandboxManager', () => {
       const req: SandboxRequest = {
         command: 'whoami',
         args: [],
-        cwd: '/test/cwd',
+        cwd: testCwd,
         env: {},
         policy: {
           networkAccess: true,
@@ -66,12 +69,32 @@ describe('WindowsSandboxManager', () => {
   });
 
   describe('File System Access', () => {
+    describe('Governance Files', () => {
+      it('should ensure governance files exist', async () => {
+        const req: SandboxRequest = {
+          command: 'test',
+          args: [],
+          cwd: testCwd,
+          env: {},
+        };
+
+        await manager.prepareCommand(req);
+
+        expect(fs.existsSync(path.join(testCwd, '.gitignore'))).toBe(true);
+        expect(fs.existsSync(path.join(testCwd, '.geminiignore'))).toBe(true);
+        expect(fs.existsSync(path.join(testCwd, '.git'))).toBe(true);
+        expect(fs.lstatSync(path.join(testCwd, '.git')).isDirectory()).toBe(
+          true,
+        );
+      });
+    });
+
     describe('Allowed Paths', () => {
       it('should grant Low Integrity access to the workspace and allowed paths', async () => {
         const req: SandboxRequest = {
           command: 'test',
           args: [],
-          cwd: '/test/cwd',
+          cwd: testCwd,
           env: {},
           policy: {
             allowedPaths: ['/test/allowed1'],
@@ -99,7 +122,7 @@ describe('WindowsSandboxManager', () => {
         const req: SandboxRequest = {
           command: 'echo',
           args: ['hello'],
-          cwd: '/test/cwd',
+          cwd: testCwd,
           env: {},
           policy: {
             forbiddenPaths: ['/test/forbidden1'],
@@ -120,7 +143,7 @@ describe('WindowsSandboxManager', () => {
         const req: SandboxRequest = {
           command: 'echo',
           args: ['hello'],
-          cwd: '/test/cwd',
+          cwd: testCwd,
           env: {},
           policy: {
             allowedPaths: [conflictPath],
@@ -156,7 +179,7 @@ describe('WindowsSandboxManager', () => {
         const req: SandboxRequest = {
           command: 'echo',
           args: ['hello'],
-          cwd: '/test/cwd',
+          cwd: testCwd,
           env: {},
           policy: {
             forbiddenPaths: ['/test/forbidden1'],
@@ -175,7 +198,7 @@ describe('WindowsSandboxManager', () => {
       const req: SandboxRequest = {
         command: 'test',
         args: [],
-        cwd: '/test/cwd',
+        cwd: testCwd,
         env: {
           API_KEY: 'secret',
           PATH: '/usr/bin',

@@ -5,16 +5,47 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import fs from 'node:fs/promises';
+import * as fs from 'node:fs';
 import { type Stats } from 'node:fs';
 import { LinuxSandboxManager } from './LinuxSandboxManager.js';
 import type { SandboxRequest } from '../../services/sandboxManager.js';
+
+const { mockFsPromises } = vi.hoisted(() => ({
+  mockFsPromises: {
+    stat: vi.fn(),
+    realpath: vi.fn((p) => Promise.resolve(p)),
+    readFile: vi.fn(),
+    writeFile: vi.fn(),
+  },
+}));
+
+vi.mock('node:fs/promises', () => ({
+  default: mockFsPromises,
+  ...mockFsPromises,
+}));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    existsSync: vi.fn(),
+    realpathSync: vi.fn(),
+    mkdirSync: vi.fn(),
+    openSync: vi.fn(),
+    closeSync: vi.fn(),
+    lstatSync: vi.fn(),
+    promises: mockFsPromises,
+  };
+});
 
 describe('LinuxSandboxManager', () => {
   const workspace = '/home/user/workspace';
   let manager: LinuxSandboxManager;
 
   beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(fs.existsSync).mockReturnValue(true);
+    vi.mocked(fs.realpathSync).mockImplementation((p) => p.toString());
     manager = new LinuxSandboxManager({ workspace });
   });
 
@@ -59,6 +90,15 @@ describe('LinuxSandboxManager', () => {
         workspace,
         workspace,
         '--unshare-all',
+        '--ro-bind',
+        `${workspace}/.gitignore`,
+        `${workspace}/.gitignore`,
+        '--ro-bind',
+        `${workspace}/.geminiignore`,
+        `${workspace}/.geminiignore`,
+        '--ro-bind',
+        `${workspace}/.git`,
+        `${workspace}/.git`,
         '--seccomp',
         '9',
         '--',
@@ -89,6 +129,57 @@ describe('LinuxSandboxManager', () => {
   });
 
   describe('File System Access', () => {
+    describe('Governance Files', () => {
+      it('protects real paths of governance files if they are symlinks', async () => {
+        vi.mocked(fs.realpathSync).mockImplementation((p) => {
+          if (p.toString() === `${workspace}/.gitignore`)
+            return '/shared/global.gitignore';
+          return p.toString();
+        });
+
+        const bwrapArgs = await getBwrapArgs({
+          command: 'ls',
+          args: [],
+          cwd: workspace,
+          env: {},
+        });
+
+        expect(bwrapArgs).toContain('--ro-bind');
+        expect(bwrapArgs).toContain(`${workspace}/.gitignore`);
+        expect(bwrapArgs).toContain('/shared/global.gitignore');
+
+        // Check that both are bound
+        const gitignoreIndex = bwrapArgs.indexOf(`${workspace}/.gitignore`);
+        expect(bwrapArgs[gitignoreIndex - 1]).toBe('--ro-bind');
+        expect(bwrapArgs[gitignoreIndex + 1]).toBe(`${workspace}/.gitignore`);
+
+        const realGitignoreIndex = bwrapArgs.indexOf(
+          '/shared/global.gitignore',
+        );
+        expect(bwrapArgs[realGitignoreIndex - 1]).toBe('--ro-bind');
+        expect(bwrapArgs[realGitignoreIndex + 1]).toBe(
+          '/shared/global.gitignore',
+        );
+      });
+
+      it('touches governance files if they do not exist', async () => {
+        vi.mocked(fs.existsSync).mockReturnValue(false);
+        vi.mocked(fs.mkdirSync).mockReturnValue(undefined);
+        vi.mocked(fs.openSync).mockReturnValue(1);
+        vi.mocked(fs.closeSync).mockReturnValue(undefined);
+
+        await getBwrapArgs({
+          command: 'ls',
+          args: [],
+          cwd: workspace,
+          env: {},
+        });
+
+        expect(fs.mkdirSync).toHaveBeenCalled();
+        expect(fs.openSync).toHaveBeenCalled();
+      });
+    });
+
     describe('Allowed Paths', () => {
       it('maps allowedPaths to bwrap binds', async () => {
         const bwrapArgs = await getBwrapArgs({
@@ -110,6 +201,15 @@ describe('LinuxSandboxManager', () => {
             '--bind',
             workspace,
             workspace,
+            '--ro-bind',
+            `${workspace}/.gitignore`,
+            `${workspace}/.gitignore`,
+            '--ro-bind',
+            `${workspace}/.geminiignore`,
+            `${workspace}/.geminiignore`,
+            '--ro-bind',
+            `${workspace}/.git`,
+            `${workspace}/.git`,
             '--bind-try',
             '/tmp/cache',
             '/tmp/cache',
@@ -134,15 +234,35 @@ describe('LinuxSandboxManager', () => {
         const seccompIndex = bwrapArgs.indexOf('--seccomp');
         const binds = bwrapArgs.slice(0, seccompIndex);
 
-        // Should only contain the primary workspace bind, not the second one with a trailing slash
-        expect(binds.filter((x) => x === workspace)).toHaveLength(2); // One for src, one for dest in --bind
-        expect(binds).not.toContain('--bind-try');
+        // Should only contain the primary workspace bind and governance files, not the second workspace bind with a trailing slash
+        expect(binds).toEqual(
+          expect.arrayContaining([
+            '--bind',
+            workspace,
+            workspace,
+            '--ro-bind',
+            `${workspace}/.gitignore`,
+            `${workspace}/.gitignore`,
+            '--ro-bind',
+            `${workspace}/.geminiignore`,
+            `${workspace}/.geminiignore`,
+            '--ro-bind',
+            `${workspace}/.git`,
+            `${workspace}/.git`,
+          ]),
+        );
+
+        // Verify workspace is only bound once (plus the base bind)
+        const workspaceBindCount = binds.filter(
+          (val, i) => val === '--bind' && binds[i + 1] === workspace,
+        ).length;
+        expect(workspaceBindCount).toBe(1);
       });
     });
 
     describe('Forbidden Paths', () => {
       it('maps forbidden directory paths to bwrap tmpfs with remount-ro', async () => {
-        vi.spyOn(fs, 'stat').mockImplementation((p) => {
+        vi.mocked(fs.promises.stat).mockImplementation((p) => {
           if (p === '/test/forbidden_dir')
             return Promise.resolve({ isDirectory: () => true } as Stats);
           const error = new Error('ENOENT');
@@ -171,7 +291,7 @@ describe('LinuxSandboxManager', () => {
       });
 
       it('maps forbidden file paths to bwrap ro-bind-try with /dev/null', async () => {
-        vi.spyOn(fs, 'stat').mockImplementation((p) => {
+        vi.mocked(fs.promises.stat).mockImplementation((p) => {
           if (p === '/test/forbidden_file')
             return Promise.resolve({ isDirectory: () => false } as Stats);
           const error = new Error('ENOENT');
@@ -202,7 +322,7 @@ describe('LinuxSandboxManager', () => {
       });
 
       it('ignores forbiddenPaths when stat throws an error', async () => {
-        vi.spyOn(fs, 'stat').mockImplementation(() => {
+        vi.mocked(fs.promises.stat).mockImplementation(() => {
           const error = new Error('ENOENT');
           Object.assign(error, { code: 'ENOENT' });
           return Promise.reject(error);
@@ -225,7 +345,7 @@ describe('LinuxSandboxManager', () => {
       });
 
       it('throws an error if stat fails with a non-ENOENT error', async () => {
-        vi.spyOn(fs, 'stat').mockImplementation(() => {
+        vi.mocked(fs.promises.stat).mockImplementation(() => {
           const error = new Error('Permission denied');
           Object.assign(error, { code: 'EACCES' });
           return Promise.reject(error);
@@ -247,7 +367,7 @@ describe('LinuxSandboxManager', () => {
       });
 
       it('prioritizes forbiddenPaths over allowedPaths by mounting them later in the bwrap arguments', async () => {
-        vi.spyOn(fs, 'stat').mockImplementation(() =>
+        vi.mocked(fs.promises.stat).mockImplementation(() =>
           Promise.resolve({ isDirectory: () => true } as Stats),
         );
 
@@ -273,16 +393,20 @@ describe('LinuxSandboxManager', () => {
       });
 
       it('masks symlinks and their targets for forbiddenPaths', async () => {
-        vi.spyOn(fs, 'realpath').mockImplementation(async (p: unknown) => {
-          if (p === '/test/symlink') return '/test/real_path';
-          return String(p);
-        });
+        vi.mocked(fs.promises.realpath).mockImplementation(
+          async (p: unknown) => {
+            if (p === '/test/symlink') return '/test/real_path';
+            return String(p);
+          },
+        );
 
-        vi.spyOn(fs, 'stat').mockImplementation(async (p: unknown) => {
+        vi.mocked(fs.promises.stat).mockImplementation(async (p: unknown) => {
           if (p === '/test/real_path') {
             return { isDirectory: () => false } as Stats;
           }
-          throw { code: 'ENOENT' };
+          const error = new Error('ENOENT');
+          Object.assign(error, { code: 'ENOENT' });
+          throw error;
         });
 
         const bwrapArgs = await getBwrapArgs({

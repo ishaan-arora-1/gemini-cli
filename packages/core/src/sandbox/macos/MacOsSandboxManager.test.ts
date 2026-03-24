@@ -6,27 +6,77 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { MacOsSandboxManager } from './MacOsSandboxManager.js';
 import type { ExecutionPolicy } from '../../services/sandboxManager.js';
-import fs from 'node:fs/promises';
+import * as fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
+
+vi.mock('../../utils/shell-utils.js', () => ({
+  initializeShellParsers: vi.fn(() => Promise.resolve()),
+  stripShellWrapper: vi.fn((cmd) => cmd),
+  getCommandRoots: vi.fn(() => []),
+  splitCommands: vi.fn(() => []),
+}));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    mkdtempSync: vi.fn((p) => p + 'abc'),
+    existsSync: vi.fn(() => true),
+    mkdirSync: vi.fn(),
+    rmSync: vi.fn(),
+    realpathSync: vi.fn((p) => p),
+    lstatSync: vi.fn((p) => ({
+      isDirectory: () => p.includes('.git') || p.includes('allowed'),
+      isFile: () => !p.includes('.git') && !p.includes('allowed'),
+    })),
+    promises: {
+      realpath: vi.fn((p) => Promise.resolve(p)),
+      stat: vi.fn(),
+      readFile: vi.fn(),
+      writeFile: vi.fn(),
+    },
+  };
+});
+
+vi.mock('node:fs/promises', async () => {
+  const fsMock = await vi.importMock<typeof import('node:fs')>('node:fs');
+  return fsMock.promises;
+});
 
 describe('MacOsSandboxManager', () => {
-  const mockWorkspace = '/test/workspace';
-  const mockAllowedPaths = ['/test/allowed'];
+  let mockWorkspace: string;
+  let mockAllowedPaths: string[];
   const mockNetworkAccess = true;
 
-  const mockPolicy: ExecutionPolicy = {
-    allowedPaths: mockAllowedPaths,
-    networkAccess: mockNetworkAccess,
-  };
-
+  let mockPolicy: ExecutionPolicy;
   let manager: MacOsSandboxManager;
 
   beforeEach(() => {
+    vi.mocked(fs.mkdtempSync).mockReturnValue('/tmp/gemini-cli-macos-test-abc');
+    vi.mocked(fs.existsSync).mockReturnValue(false);
+
+    mockWorkspace = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'gemini-cli-macos-test-'),
+    );
+    mockAllowedPaths = [
+      path.join(os.tmpdir(), 'gemini-cli-macos-test-allowed'),
+    ];
+    if (!fs.existsSync(mockAllowedPaths[0])) {
+      fs.mkdirSync(mockAllowedPaths[0]);
+    }
+
+    mockPolicy = {
+      allowedPaths: mockAllowedPaths,
+      networkAccess: mockNetworkAccess,
+    };
+
     manager = new MacOsSandboxManager({ workspace: mockWorkspace });
     // Mock realpath to just return the path for testing
-    vi.spyOn(fs, 'realpath').mockImplementation((p) =>
+    vi.mocked(fs.promises.realpath).mockImplementation((p) =>
       Promise.resolve(p as string),
     );
+    vi.mocked(fs.realpathSync).mockImplementation((p) => p as string);
   });
 
   afterEach(() => {
@@ -52,8 +102,13 @@ describe('MacOsSandboxManager', () => {
       expect(profile).not.toContain('(allow network*)');
 
       expect(result.args).toContain('-D');
-      expect(result.args).toContain('WORKSPACE=/test/workspace');
+      expect(result.args).toContain(`WORKSPACE=${mockWorkspace}`);
       expect(result.args).toContain(`TMPDIR=${os.tmpdir()}`);
+
+      // Governance files should be protected
+      expect(profile).toContain(
+        '(deny file-write* (literal (param "GOVERNANCE_FILE_0")))',
+      );
     });
 
     it('should format the executable and arguments correctly for sandbox-exec', async () => {
@@ -100,7 +155,7 @@ describe('MacOsSandboxManager', () => {
   describe('File System Access', () => {
     describe('Allowed Paths', () => {
       it('should parameterize allowed paths and normalize them', async () => {
-        vi.spyOn(fs, 'realpath').mockImplementation((p) => {
+        vi.mocked(fs.promises.realpath).mockImplementation((p) => {
           if (p === '/test/symlink') return Promise.resolve('/test/real_path');
           return Promise.resolve(p as string);
         });
@@ -127,7 +182,7 @@ describe('MacOsSandboxManager', () => {
 
     describe('Forbidden Paths', () => {
       it('should generate deny rules for forbiddenPaths', async () => {
-        vi.spyOn(fs, 'realpath').mockImplementation((p) => {
+        vi.mocked(fs.promises.realpath).mockImplementation((p) => {
           if (p === '/test/symlink') return Promise.resolve('/test/real_path');
           return Promise.resolve(p as string);
         });
