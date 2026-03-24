@@ -205,4 +205,95 @@ describe('LinuxSandboxManager', () => {
       `${workspace}/.git`,
     ]);
   });
+
+  it('maps forbiddenPaths to empty mounts', async () => {
+    vi.spyOn(fs.promises, 'stat').mockImplementation(async (p) => {
+      // Mock /tmp/cache as a directory, and /opt/secret.txt as a file
+      if (p.toString().includes('cache')) {
+        return { isDirectory: () => true } as fs.Stats;
+      }
+      return { isDirectory: () => false } as fs.Stats;
+    });
+
+    const bwrapArgs = await getBwrapArgs({
+      command: 'ls',
+      args: ['-la'],
+      cwd: workspace,
+      env: {},
+      policy: {
+        forbiddenPaths: ['/tmp/cache', '/opt/secret.txt'],
+      },
+    });
+
+    const bindsIndex = bwrapArgs.indexOf('--seccomp');
+    const binds = bwrapArgs.slice(bwrapArgs.indexOf('--bind'), bindsIndex);
+
+    expect(binds).toEqual([
+      '--bind',
+      workspace,
+      workspace,
+      '--ro-bind',
+      `${workspace}/.gitignore`,
+      `${workspace}/.gitignore`,
+      '--ro-bind',
+      `${workspace}/.geminiignore`,
+      `${workspace}/.geminiignore`,
+      '--ro-bind',
+      `${workspace}/.git`,
+      `${workspace}/.git`,
+      '--tmpfs',
+      '/private/tmp/cache',
+      '--remount-ro',
+      '/private/tmp/cache',
+      '--ro-bind-try',
+      '/dev/null',
+      '/tmp/cache',
+      '--ro-bind-try',
+      '/dev/null',
+      '/opt/secret.txt',
+    ]);
+  });
+
+  it('overrides allowedPaths if a path is also in forbiddenPaths', async () => {
+    vi.spyOn(fs.promises, 'stat').mockImplementation(async () => ({ isDirectory: () => true } as fs.Stats));
+
+    const bwrapArgs = await getBwrapArgs({
+      command: 'ls',
+      args: ['-la'],
+      cwd: workspace,
+      env: {},
+      policy: {
+        allowedPaths: ['/tmp/conflict'],
+        forbiddenPaths: ['/tmp/conflict'],
+      },
+    });
+
+    const bindsIndex = bwrapArgs.indexOf('--seccomp');
+    const binds = bwrapArgs.slice(bwrapArgs.indexOf('--bind'), bindsIndex);
+
+    expect(binds).toEqual([
+      '--bind',
+      workspace,
+      workspace,
+      '--ro-bind',
+      `${workspace}/.gitignore`,
+      `${workspace}/.gitignore`,
+      '--ro-bind',
+      `${workspace}/.geminiignore`,
+      `${workspace}/.geminiignore`,
+      '--ro-bind',
+      `${workspace}/.git`,
+      `${workspace}/.git`,
+      '--bind-try',
+      '/tmp/conflict',
+      '/tmp/conflict',
+      '--tmpfs',
+      '/private/tmp/conflict',
+      '--remount-ro',
+      '/private/tmp/conflict',
+      '--ro-bind-try',
+      '/dev/null',
+      '/tmp/conflict',
+    ]);
+  });
 });

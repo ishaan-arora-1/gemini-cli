@@ -65,6 +65,50 @@ describe('seatbeltArgsBuilder', () => {
     expect(args).toContain('ALLOWED_PATH_1=/test/real_path');
   });
 
+  it('should parameterize forbidden paths and explicitly deny them', async () => {
+    vi.spyOn(sandboxManager, 'tryRealpath').mockImplementation(async (p) => p);
+
+    const args = await buildSeatbeltArgs({
+      workspace: '/test',
+      forbiddenPaths: ['/secret/path'],
+    });
+
+    const profile = args[1];
+
+    expect(args).toContain('-D');
+    expect(args).toContain('FORBIDDEN_PATH_0=/secret/path');
+
+    expect(profile).toContain(
+      '(deny file-read* file-write* (subpath (param "FORBIDDEN_PATH_0")))',
+    );
+  });
+
+  it('should override allowed paths if a path is also in forbidden paths', async () => {
+    vi.spyOn(sandboxManager, 'tryRealpath').mockImplementation(async (p) => p);
+
+    const args = await buildSeatbeltArgs({
+      workspace: '/test',
+      allowedPaths: ['/custom/path1'],
+      forbiddenPaths: ['/custom/path1'],
+    });
+
+    const profile = args[1];
+
+    const allowString =
+      '(allow file-read* file-write* (subpath (param "ALLOWED_PATH_0")))';
+    const denyString =
+      '(deny file-read* file-write* (subpath (param "FORBIDDEN_PATH_0")))';
+
+    expect(profile).toContain(allowString);
+    expect(profile).toContain(denyString);
+
+    // Verify ordering: The explicit deny must appear AFTER the explicit allow in the profile string
+    // Seatbelt rules are evaluated in order where the latest rule matching a path wins
+    const allowIndex = profile.indexOf(allowString);
+    const denyIndex = profile.indexOf(denyString);
+    expect(denyIndex).toBeGreaterThan(allowIndex);
+  });
+
   describe('governance files', () => {
     it('should inject explicit deny rules for governance files', async () => {
       vi.spyOn(sandboxManager, 'tryRealpath').mockImplementation(async (p) =>
