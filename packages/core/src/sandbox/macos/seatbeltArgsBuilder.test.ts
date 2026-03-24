@@ -3,24 +3,17 @@
  * Copyright 2026 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { buildSeatbeltArgs } from './seatbeltArgsBuilder.js';
-import * as sandboxManager from '../../services/sandboxManager.js';
 import fs from 'node:fs';
 import os from 'node:os';
 
 describe('seatbeltArgsBuilder', () => {
-  beforeEach(() => {
-    vi.restoreAllMocks();
-  });
+  it('should build a strict allowlist profile allowing the workspace via param', () => {
+    // Mock realpathSync to just return the path for testing
+    vi.spyOn(fs, 'realpathSync').mockImplementation((p) => p as string);
 
-  it('should build a strict allowlist profile allowing the workspace via param', async () => {
-    // Mock tryRealpath to just return the path for testing
-    vi.spyOn(sandboxManager, 'tryRealpath').mockImplementation(async (p) => p);
-
-    const args = await buildSeatbeltArgs({
-      workspace: '/Users/test/workspace',
-    });
+    const args = buildSeatbeltArgs({ workspace: '/Users/test/workspace' });
 
     expect(args[0]).toBe('-p');
     const profile = args[1];
@@ -33,25 +26,23 @@ describe('seatbeltArgsBuilder', () => {
     expect(args).toContain('-D');
     expect(args).toContain('WORKSPACE=/Users/test/workspace');
     expect(args).toContain(`TMPDIR=${os.tmpdir()}`);
+
+    vi.restoreAllMocks();
   });
 
-  it('should allow network when networkAccess is true', async () => {
-    vi.spyOn(sandboxManager, 'tryRealpath').mockImplementation(async (p) => p);
-    const args = await buildSeatbeltArgs({
-      workspace: '/test',
-      networkAccess: true,
-    });
+  it('should allow network when networkAccess is true', () => {
+    const args = buildSeatbeltArgs({ workspace: '/test', networkAccess: true });
     const profile = args[1];
     expect(profile).toContain('(allow network-outbound)');
   });
 
-  it('should parameterize allowed paths and normalize them', async () => {
-    vi.spyOn(sandboxManager, 'tryRealpath').mockImplementation(async (p) => {
+  it('should parameterize allowed paths and normalize them', () => {
+    vi.spyOn(fs, 'realpathSync').mockImplementation((p) => {
       if (p === '/test/symlink') return '/test/real_path';
-      return p;
+      return p as string;
     });
 
-    const args = await buildSeatbeltArgs({
+    const args = buildSeatbeltArgs({
       workspace: '/test',
       allowedPaths: ['/custom/path1', '/test/symlink'],
     });
@@ -63,42 +54,50 @@ describe('seatbeltArgsBuilder', () => {
     expect(args).toContain('-D');
     expect(args).toContain('ALLOWED_PATH_0=/custom/path1');
     expect(args).toContain('ALLOWED_PATH_1=/test/real_path');
+
+    vi.restoreAllMocks();
   });
 
-  it('should resolve parent directories if a file does not exist', async () => {
-    vi.spyOn(sandboxManager, 'tryRealpath').mockImplementation(async (p) => {
+  it('should resolve parent directories if a file does not exist', () => {
+    vi.spyOn(fs, 'realpathSync').mockImplementation((p) => {
       if (p === '/test/symlink/nonexistent.txt') {
-        return '/test/real_path/nonexistent.txt';
+        const error = new Error('ENOENT');
+        Object.assign(error, { code: 'ENOENT' });
+        throw error;
       }
-      return p;
+      if (p === '/test/symlink') {
+        return '/test/real_path';
+      }
+      return p as string;
     });
 
-    const args = await buildSeatbeltArgs({
+    const args = buildSeatbeltArgs({
       workspace: '/test/symlink/nonexistent.txt',
     });
 
     expect(args).toContain('WORKSPACE=/test/real_path/nonexistent.txt');
+    vi.restoreAllMocks();
   });
 
-  it('should throw if tryRealpath throws a non-ENOENT error', async () => {
-    vi.spyOn(sandboxManager, 'tryRealpath').mockImplementation(async () => {
+  it('should throw if realpathSync throws a non-ENOENT error', () => {
+    vi.spyOn(fs, 'realpathSync').mockImplementation(() => {
       const error = new Error('Permission denied');
       Object.assign(error, { code: 'EACCES' });
       throw error;
     });
 
-    await expect(
+    expect(() =>
       buildSeatbeltArgs({
         workspace: '/test/workspace',
       }),
-    ).rejects.toThrow('Permission denied');
+    ).toThrow('Permission denied');
+
+    vi.restoreAllMocks();
   });
 
   describe('governance files', () => {
-    it('should inject explicit deny rules for governance files', async () => {
-      vi.spyOn(sandboxManager, 'tryRealpath').mockImplementation(async (p) =>
-        p.toString(),
-      );
+    it('should inject explicit deny rules for governance files', () => {
+      vi.spyOn(fs, 'realpathSync').mockImplementation((p) => p.toString());
       vi.spyOn(fs, 'existsSync').mockReturnValue(true);
       vi.spyOn(fs, 'lstatSync').mockImplementation(
         (p) =>
@@ -108,9 +107,7 @@ describe('seatbeltArgsBuilder', () => {
           }) as unknown as fs.Stats,
       );
 
-      const args = await buildSeatbeltArgs({
-        workspace: '/Users/test/workspace',
-      });
+      const args = buildSeatbeltArgs({ workspace: '/Users/test/workspace' });
       const profile = args[1];
 
       // .gitignore should be a literal deny
@@ -127,10 +124,12 @@ describe('seatbeltArgsBuilder', () => {
       expect(profile).toContain(
         '(deny file-write* (subpath (param "GOVERNANCE_FILE_2")))',
       );
+
+      vi.restoreAllMocks();
     });
 
-    it('should protect both the symlink and the real path if they differ', async () => {
-      vi.spyOn(sandboxManager, 'tryRealpath').mockImplementation(async (p) => {
+    it('should protect both the symlink and the real path if they differ', () => {
+      vi.spyOn(fs, 'realpathSync').mockImplementation((p) => {
         if (p === '/test/workspace/.gitignore') return '/test/real/.gitignore';
         return p.toString();
       });
@@ -143,7 +142,7 @@ describe('seatbeltArgsBuilder', () => {
           }) as unknown as fs.Stats,
       );
 
-      const args = await buildSeatbeltArgs({ workspace: '/test/workspace' });
+      const args = buildSeatbeltArgs({ workspace: '/test/workspace' });
       const profile = args[1];
 
       expect(args).toContain('GOVERNANCE_FILE_0=/test/workspace/.gitignore');
@@ -154,6 +153,8 @@ describe('seatbeltArgsBuilder', () => {
       expect(profile).toContain(
         '(deny file-write* (literal (param "REAL_GOVERNANCE_FILE_0")))',
       );
+
+      vi.restoreAllMocks();
     });
   });
 });

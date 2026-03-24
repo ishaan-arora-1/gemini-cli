@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import * as fs from 'node:fs';
+import fs from 'node:fs';
 import { join, dirname, normalize } from 'node:path';
 import os from 'node:os';
 import {
@@ -12,7 +12,6 @@ import {
   type GlobalSandboxOptions,
   type SandboxRequest,
   type SandboxedCommand,
-  type ExecutionPolicy,
   GOVERNANCE_FILES,
   sanitizePaths,
   tryRealpath,
@@ -114,9 +113,30 @@ export class LinuxSandboxManager implements SandboxManager {
     const sanitizedEnv = sanitizeEnvironment(req.env, sanitizationConfig);
 
     const bwrapArgs: string[] = [
-      ...this.getBaseBwrapArgs(),
-      ...this.getNetworkArgs(req.policy?.networkAccess),
-      ...(await this.getPolicyArgs(req.policy)),
+      ...(req.policy?.networkAccess
+        ? [
+            '--unshare-user',
+            '--unshare-ipc',
+            '--unshare-pid',
+            '--unshare-uts',
+            '--unshare-cgroup',
+          ]
+        : ['--unshare-all']),
+      '--new-session', // Isolate session
+      '--die-with-parent', // Prevent orphaned runaway processes
+      '--ro-bind',
+      '/',
+      '/',
+      '--dev', // Creates a safe, minimal /dev (replaces --dev-bind)
+      '/dev',
+      '--proc', // Creates a fresh procfs for the unshared PID namespace
+      '/proc',
+      '--tmpfs', // Provides an isolated, writable /tmp directory
+      '/tmp',
+      // Note: --dev /dev sets up /dev/pts automatically
+      '--bind',
+      this.options.workspace,
+      this.options.workspace,
     ];
 
     // Protected governance files are bind-mounted as read-only, even if the workspace is RW.
@@ -131,6 +151,42 @@ export class LinuxSandboxManager implements SandboxManager {
       bwrapArgs.push('--ro-bind', filePath, filePath);
       if (realPath !== filePath) {
         bwrapArgs.push('--ro-bind', realPath, realPath);
+      }
+    }
+
+    const allowedPaths = sanitizePaths(req.policy?.allowedPaths) || [];
+    const normalizedWorkspace = this.normalizePath(this.options.workspace);
+    for (const p of allowedPaths) {
+      if (this.normalizePath(p) !== normalizedWorkspace) {
+        bwrapArgs.push('--bind-try', p, p);
+      }
+    }
+
+    const forbiddenPaths = sanitizePaths(req.policy?.forbiddenPaths) || [];
+    for (const p of forbiddenPaths) {
+      try {
+        const resolvedPath = await tryRealpath(p);
+        const stats = await fs.promises.stat(resolvedPath);
+
+        if (stats.isDirectory()) {
+          // Directories are masked by an empty, read-only tmpfs.
+          bwrapArgs.push('--tmpfs', resolvedPath, '--remount-ro', resolvedPath);
+        } else {
+          // Files are masked by binding them to /dev/null.
+          bwrapArgs.push('--ro-bind-try', '/dev/null', resolvedPath);
+        }
+
+        // Ensure the original path (if it was a symlink) is also masked.
+        if (resolvedPath !== normalize(p)) {
+          bwrapArgs.push('--ro-bind-try', '/dev/null', p);
+        }
+      } catch (e) {
+        if (isNodeError(e) && e.code === 'ENOENT') continue;
+        throw new Error(
+          `Failed to deny access to forbidden path: ${p}. ${
+            e instanceof Error ? e.message : String(e)
+          }`,
+        );
       }
     }
 
@@ -152,92 +208,6 @@ export class LinuxSandboxManager implements SandboxManager {
       args: shArgs,
       env: sanitizedEnv,
     };
-  }
-
-  /**
-   * Returns the core isolation flags for Bubblewrap.
-   */
-  private getBaseBwrapArgs(): string[] {
-    return [
-      '--new-session', // Isolate session
-      '--die-with-parent', // Prevent orphaned runaway processes
-      '--ro-bind',
-      '/',
-      '/',
-      '--dev', // Creates a safe, minimal /dev (replaces --dev-bind)
-      '/dev',
-      '--proc', // Creates a fresh procfs for the unshared PID namespace
-      '/proc',
-      '--tmpfs', // Provides an isolated, writable /tmp directory
-      '/tmp',
-      // Note: --dev /dev sets up /dev/pts automatically
-      '--bind',
-      this.options.workspace,
-      this.options.workspace,
-    ];
-  }
-
-  /**
-   * Configures network isolation based on policy.
-   */
-  private getNetworkArgs(networkAccess?: boolean): string[] {
-    if (networkAccess) {
-      // Unshare everything EXCEPT the network namespace.
-      // bwrap --unshare-all includes --unshare-net, which we want to avoid.
-      return [
-        '--unshare-user',
-        '--unshare-ipc',
-        '--unshare-pid',
-        '--unshare-uts',
-        '--unshare-cgroup',
-      ];
-    }
-    return ['--unshare-all'];
-  }
-
-  /**
-   * Translates execution policy into filesystem binding arguments.
-   */
-  private async getPolicyArgs(policy?: ExecutionPolicy): Promise<string[]> {
-    const args: string[] = [];
-    const normalizedWorkspace = this.normalizePath(this.options.workspace);
-
-    const allowedPaths = sanitizePaths(policy?.allowedPaths) || [];
-    for (const p of allowedPaths) {
-      if (this.normalizePath(p) !== normalizedWorkspace) {
-        args.push('--bind-try', p, p);
-      }
-    }
-
-    const forbiddenPaths = sanitizePaths(policy?.forbiddenPaths) || [];
-    for (const p of forbiddenPaths) {
-      try {
-        const resolvedPath = await tryRealpath(p);
-        const stats = await fs.promises.stat(resolvedPath);
-
-        if (stats.isDirectory()) {
-          // Directories are masked by an empty, read-only tmpfs.
-          args.push('--tmpfs', resolvedPath, '--remount-ro', resolvedPath);
-        } else {
-          // Files are masked by binding them to /dev/null.
-          args.push('--ro-bind-try', '/dev/null', resolvedPath);
-        }
-
-        // Ensure the original path (if it was a symlink) is also masked.
-        if (resolvedPath !== normalize(p)) {
-          args.push('--ro-bind-try', '/dev/null', p);
-        }
-      } catch (e) {
-        if (isNodeError(e) && e.code === 'ENOENT') continue;
-        throw new Error(
-          `Failed to deny access to forbidden path: ${p}. ${
-            e instanceof Error ? e.message : String(e)
-          }`,
-        );
-      }
-    }
-
-    return args;
   }
 
   private normalizePath(p: string): string {
