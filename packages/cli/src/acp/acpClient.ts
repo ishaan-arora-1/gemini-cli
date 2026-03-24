@@ -19,7 +19,6 @@ import {
   clearCachedCredentialFile,
   isNodeError,
   getErrorMessage,
-  isWithinRoot,
   getErrorStatus,
   MCPServerConfig,
   DiscoveredMCPTool,
@@ -1252,7 +1251,26 @@ export class Session {
           this.context.config.getTargetDir(),
           pathName,
         );
-        if (isWithinRoot(absolutePath, this.context.config.getTargetDir())) {
+
+        // If the path is absolute and exists, we treat it as an explicitly shared resource.
+        if (path.isAbsolute(pathName)) {
+          try {
+            await fs.access(absolutePath);
+            // Explicitly allow this path for reading in this session.
+            this.context.config
+              .getWorkspaceContext()
+              .addReadOnlyPath(absolutePath);
+          } catch {
+            // Path doesn't exist or isn't accessible, ignore
+          }
+        }
+
+        const validationError = this.context.config.validatePathAccess(
+          absolutePath,
+          'read',
+        );
+
+        if (!validationError) {
           const stats = await fs.stat(absolutePath);
           if (stats.isDirectory()) {
             currentPathSpec = pathName.endsWith('/')
@@ -1267,8 +1285,15 @@ export class Session {
           resolvedSuccessfully = true;
         } else {
           this.debug(
-            `Path ${pathName} is outside the project directory. Skipping.`,
+            `Path ${pathName} access disallowed: ${validationError}. Skipping.`,
           );
+          await this.sendUpdate({
+            sessionUpdate: 'agent_thought_chunk',
+            content: {
+              type: 'text',
+              text: `Warning: skipping access to "${pathName}". Reason: ${validationError}`,
+            },
+          });
         }
       } catch (error) {
         if (isNodeError(error) && error.code === 'ENOENT') {
