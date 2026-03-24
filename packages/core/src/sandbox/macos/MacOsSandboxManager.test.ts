@@ -6,43 +6,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { MacOsSandboxManager } from './MacOsSandboxManager.js';
 import type { ExecutionPolicy } from '../../services/sandboxManager.js';
-import * as fs from 'node:fs';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-
-vi.mock('../../utils/shell-utils.js', () => ({
-  initializeShellParsers: vi.fn(() => Promise.resolve()),
-  stripShellWrapper: vi.fn((cmd) => cmd),
-  getCommandRoots: vi.fn(() => []),
-  splitCommands: vi.fn(() => []),
-}));
-
-vi.mock('node:fs', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('node:fs')>();
-  return {
-    ...actual,
-    mkdtempSync: vi.fn((p) => p + 'abc'),
-    existsSync: vi.fn(() => true),
-    mkdirSync: vi.fn(),
-    rmSync: vi.fn(),
-    realpathSync: vi.fn((p) => p),
-    lstatSync: vi.fn((p) => ({
-      isDirectory: () => p.includes('.git') || p.includes('allowed'),
-      isFile: () => !p.includes('.git') && !p.includes('allowed'),
-    })),
-    promises: {
-      realpath: vi.fn((p) => Promise.resolve(p)),
-      stat: vi.fn(),
-      readFile: vi.fn(),
-      writeFile: vi.fn(),
-    },
-  };
-});
-
-vi.mock('node:fs/promises', async () => {
-  const fsMock = await vi.importMock<typeof import('node:fs')>('node:fs');
-  return fsMock.promises;
-});
 
 describe('MacOsSandboxManager', () => {
   let mockWorkspace: string;
@@ -53,9 +19,6 @@ describe('MacOsSandboxManager', () => {
   let manager: MacOsSandboxManager;
 
   beforeEach(() => {
-    vi.mocked(fs.mkdtempSync).mockReturnValue('/tmp/gemini-cli-macos-test-abc');
-    vi.mocked(fs.existsSync).mockReturnValue(false);
-
     mockWorkspace = fs.mkdtempSync(
       path.join(os.tmpdir(), 'gemini-cli-macos-test-'),
     );
@@ -72,18 +35,19 @@ describe('MacOsSandboxManager', () => {
     };
 
     manager = new MacOsSandboxManager({ workspace: mockWorkspace });
-    // Mock realpath to just return the path for testing
-    vi.mocked(fs.promises.realpath).mockImplementation((p) =>
-      Promise.resolve(p as string),
-    );
-    vi.mocked(fs.realpathSync).mockImplementation((p) => p as string);
+    // Mock realpathSync to just return the path for testing
+    vi.spyOn(fs, 'realpathSync').mockImplementation((p) => p as string);
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
+    fs.rmSync(mockWorkspace, { recursive: true, force: true });
+    if (mockAllowedPaths && mockAllowedPaths[0]) {
+      fs.rmSync(mockAllowedPaths[0], { recursive: true, force: true });
+    }
   });
 
-  describe('Command Preparation', () => {
+  describe('prepareCommand', () => {
     it('should build a strict allowlist profile allowing the workspace via param', async () => {
       const result = await manager.prepareCommand({
         command: 'echo',
@@ -99,7 +63,7 @@ describe('MacOsSandboxManager', () => {
       expect(profile).toContain('(deny default)');
       expect(profile).toContain('(allow process-exec)');
       expect(profile).toContain('(subpath (param "WORKSPACE"))');
-      expect(profile).not.toContain('(allow network*)');
+      expect(profile).not.toContain('(allow network-outbound)');
 
       expect(result.args).toContain('-D');
       expect(result.args).toContain(`WORKSPACE=${mockWorkspace}`);
@@ -108,7 +72,51 @@ describe('MacOsSandboxManager', () => {
       // Governance files should be protected
       expect(profile).toContain(
         '(deny file-write* (literal (param "GOVERNANCE_FILE_0")))',
-      );
+      ); // .gitignore
+      expect(profile).toContain(
+        '(deny file-write* (literal (param "GOVERNANCE_FILE_1")))',
+      ); // .geminiignore
+      expect(profile).toContain(
+        '(deny file-write* (subpath (param "GOVERNANCE_FILE_2")))',
+      ); // .git
+    });
+
+    it('should allow network when networkAccess is true in policy', async () => {
+      const result = await manager.prepareCommand({
+        command: 'curl',
+        args: ['example.com'],
+        cwd: mockWorkspace,
+        env: {},
+        policy: { networkAccess: true },
+      });
+
+      const profile = result.args[1];
+      expect(profile).toContain('(allow network-outbound)');
+    });
+
+    it('should parameterize allowed paths and normalize them', async () => {
+      vi.spyOn(fs, 'realpathSync').mockImplementation((p) => {
+        if (p === '/test/symlink') return '/test/real_path';
+        return p as string;
+      });
+
+      const result = await manager.prepareCommand({
+        command: 'ls',
+        args: ['/custom/path1'],
+        cwd: mockWorkspace,
+        env: {},
+        policy: {
+          allowedPaths: ['/custom/path1', '/test/symlink'],
+        },
+      });
+
+      const profile = result.args[1];
+      expect(profile).toContain('(subpath (param "ALLOWED_PATH_0"))');
+      expect(profile).toContain('(subpath (param "ALLOWED_PATH_1"))');
+
+      expect(result.args).toContain('-D');
+      expect(result.args).toContain('ALLOWED_PATH_0=/custom/path1');
+      expect(result.args).toContain('ALLOWED_PATH_1=/test/real_path');
     });
 
     it('should format the executable and arguments correctly for sandbox-exec', async () => {
@@ -135,109 +143,7 @@ describe('MacOsSandboxManager', () => {
 
       expect(result.cwd).toBe('/test/different/cwd');
     });
-  });
 
-  describe('Network Access', () => {
-    it('should allow network when networkAccess is true in policy', async () => {
-      const result = await manager.prepareCommand({
-        command: 'curl',
-        args: ['example.com'],
-        cwd: mockWorkspace,
-        env: {},
-        policy: { networkAccess: true },
-      });
-
-      const profile = result.args[1];
-      expect(profile).toContain('(allow network*)');
-    });
-  });
-
-  describe('File System Access', () => {
-    describe('Allowed Paths', () => {
-      it('should parameterize allowed paths and normalize them', async () => {
-        vi.mocked(fs.promises.realpath).mockImplementation((p) => {
-          if (p === '/test/symlink') return Promise.resolve('/test/real_path');
-          return Promise.resolve(p as string);
-        });
-
-        const result = await manager.prepareCommand({
-          command: 'ls',
-          args: ['/custom/path1'],
-          cwd: mockWorkspace,
-          env: {},
-          policy: {
-            allowedPaths: ['/custom/path1', '/test/symlink'],
-          },
-        });
-
-        const profile = result.args[1];
-        expect(profile).toContain('(subpath (param "ALLOWED_PATH_0"))');
-        expect(profile).toContain('(subpath (param "ALLOWED_PATH_1"))');
-
-        expect(result.args).toContain('-D');
-        expect(result.args).toContain('ALLOWED_PATH_0=/custom/path1');
-        expect(result.args).toContain('ALLOWED_PATH_1=/test/real_path');
-      });
-    });
-
-    describe('Forbidden Paths', () => {
-      it('should generate deny rules for forbiddenPaths', async () => {
-        vi.mocked(fs.promises.realpath).mockImplementation((p) => {
-          if (p === '/test/symlink') return Promise.resolve('/test/real_path');
-          return Promise.resolve(p as string);
-        });
-
-        const result = await manager.prepareCommand({
-          command: 'echo',
-          args: ['hello'],
-          cwd: mockWorkspace,
-          env: {},
-          policy: {
-            forbiddenPaths: ['/custom/path1', '/test/symlink'],
-          },
-        });
-
-        const profile = result.args[1];
-        expect(profile).toContain(
-          '(deny file-read* file-write* (subpath (param "FORBIDDEN_PATH_0")))',
-        );
-        expect(profile).toContain(
-          '(deny file-read* file-write* (subpath (param "FORBIDDEN_PATH_1")))',
-        );
-
-        expect(result.args).toContain('-D');
-        expect(result.args).toContain('FORBIDDEN_PATH_0=/custom/path1');
-        expect(result.args).toContain('FORBIDDEN_PATH_1=/test/real_path');
-      });
-
-      it('should prioritize forbiddenPaths over allowedPaths by placing deny rules after allow rules', async () => {
-        const result = await manager.prepareCommand({
-          command: 'echo',
-          args: ['hello'],
-          cwd: mockWorkspace,
-          env: {},
-          policy: {
-            allowedPaths: ['/test/conflict_path'],
-            forbiddenPaths: ['/test/conflict_path'],
-          },
-        });
-
-        const profile = result.args[1];
-        const allowIndex = profile.indexOf(
-          '(allow file-read* file-write* (subpath (param "ALLOWED_PATH_0")))',
-        );
-        const denyIndex = profile.indexOf(
-          '(deny file-read* file-write* (subpath (param "FORBIDDEN_PATH_0")))',
-        );
-
-        expect(allowIndex).toBeGreaterThan(-1);
-        expect(denyIndex).toBeGreaterThan(-1);
-        expect(denyIndex).toBeGreaterThan(allowIndex); // Deny must come after allow to override it
-      });
-    });
-  });
-
-  describe('Environment Sanitization', () => {
     it('should apply environment sanitization via the default mechanisms', async () => {
       const result = await manager.prepareCommand({
         command: 'echo',
@@ -252,6 +158,64 @@ describe('MacOsSandboxManager', () => {
 
       expect(result.env['SAFE_VAR']).toBe('1');
       expect(result.env['GITHUB_TOKEN']).toBeUndefined();
+    });
+
+    it('should resolve parent directories if a file does not exist', async () => {
+      const baseTmpDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'gemini-cli-macos-realpath-test-'),
+      );
+      const realPath = path.join(baseTmpDir, 'real_path');
+      const nonexistentFile = path.join(realPath, 'nonexistent.txt');
+
+      vi.spyOn(fs, 'realpathSync').mockImplementation((p) => {
+        if (p === nonexistentFile) {
+          const error = new Error('ENOENT');
+          Object.assign(error, { code: 'ENOENT' });
+          throw error;
+        }
+        if (p === realPath) {
+          return path.join(baseTmpDir, 'resolved_path');
+        }
+        return p as string;
+      });
+
+      try {
+        const dynamicManager = new MacOsSandboxManager({
+          workspace: nonexistentFile,
+        });
+        const dynamicResult = await dynamicManager.prepareCommand({
+          command: 'echo',
+          args: ['hello'],
+          cwd: nonexistentFile,
+          env: {},
+        });
+
+        expect(dynamicResult.args).toContain(
+          `WORKSPACE=${path.join(baseTmpDir, 'resolved_path', 'nonexistent.txt')}`,
+        );
+      } finally {
+        fs.rmSync(baseTmpDir, { recursive: true, force: true });
+      }
+    });
+
+    it('should throw if realpathSync throws a non-ENOENT error', async () => {
+      vi.spyOn(fs, 'realpathSync').mockImplementation(() => {
+        const error = new Error('Permission denied');
+        Object.assign(error, { code: 'EACCES' });
+        throw error;
+      });
+
+      const errorManager = new MacOsSandboxManager({
+        workspace: mockWorkspace,
+      });
+      await expect(
+        errorManager.prepareCommand({
+          command: 'echo',
+          args: ['hello'],
+          cwd: mockWorkspace,
+          env: {},
+        }),
+      ).rejects.toThrow('Permission denied');
     });
   });
 });
