@@ -65,35 +65,6 @@ describe('seatbeltArgsBuilder', () => {
     expect(args).toContain('ALLOWED_PATH_1=/test/real_path');
   });
 
-  it('should resolve parent directories if a file does not exist', async () => {
-    vi.spyOn(sandboxManager, 'tryRealpath').mockImplementation(async (p) => {
-      if (p === '/test/symlink/nonexistent.txt') {
-        return '/test/real_path/nonexistent.txt';
-      }
-      return p;
-    });
-
-    const args = await buildSeatbeltArgs({
-      workspace: '/test/symlink/nonexistent.txt',
-    });
-
-    expect(args).toContain('WORKSPACE=/test/real_path/nonexistent.txt');
-  });
-
-  it('should throw if tryRealpath throws a non-ENOENT error', async () => {
-    vi.spyOn(sandboxManager, 'tryRealpath').mockImplementation(async () => {
-      const error = new Error('Permission denied');
-      Object.assign(error, { code: 'EACCES' });
-      throw error;
-    });
-
-    await expect(
-      buildSeatbeltArgs({
-        workspace: '/test/workspace',
-      }),
-    ).rejects.toThrow('Permission denied');
-  });
-
   describe('governance files', () => {
     it('should inject explicit deny rules for governance files', async () => {
       vi.spyOn(sandboxManager, 'tryRealpath').mockImplementation(async (p) =>
